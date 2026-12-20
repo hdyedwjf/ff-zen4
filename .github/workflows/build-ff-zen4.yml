@@ -1,23 +1,19 @@
-name: Build Firefox Zen4 Deb
+name: Build Firefox ESR Zen4 Deb
 
 on:
-  workflow_dispatch: # 允许手动触发
+  workflow_dispatch:
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    container:
-      image: debian:trixie-slim # 使用 Debian 13 容器
+    # 注意：这里不再全局声明 container！
 
     steps:
-    - name: Checkout repository
-      uses: actions/checkout@v4
-
-    - name: Free up disk space
+    # ✅ 这一步在宿主机运行，有 sudo，可以清理宿主机磁盘
+    - name: Free up disk space (Host machine)
       run: |
         echo "清理前磁盘空间："
         df -h
-        # 暴力清理不需要的预装环境，腾出 40G+ 空间
         sudo rm -rf /usr/local/lib/android || true
         sudo rm -rf /usr/share/dotnet || true
         sudo rm -rf /opt/hostedtoolcache || true
@@ -29,41 +25,51 @@ jobs:
         echo "清理后磁盘空间："
         df -h
 
-    - name: Setup environment & Get source
+    # ✅ 从这一步开始，进入 Debian 容器环境
+    - name: Setup environment & Get source (In Debian container)
+      container:
+        image: debian:trixie-slim
+        options: --user root
       run: |
-        # 开启 deb-src 源码仓库
-        sudo sed -i 's/^# deb-src/deb-src/' /etc/apt/sources.list
-        sudo apt-get update
+        # 1. 针对 Debian 12/13 的新 DEB822 格式源文件开启 deb-src
+        if [ -f /etc/apt/sources.list.d/debian.sources ]; then
+          sed -i 's/^Components: main$/Components: main contrib non-free non-free-firmware/' /etc/apt/sources.list.d/debian.sources
+          sed -i '/^Components:/a Types: deb deb-src' /etc/apt/sources.list.d/debian.sources
+        else
+          sed -i 's/^# deb-src/deb-src/' /etc/apt/sources.list
+        fi
         
-        # 安装基础打包工具
-        sudo apt-get install -y devscripts build-essential fakeroot dpkg-dev
+        # 2. 更新并安装基础工具（容器内是 Root，无 sudo）
+        apt-get update
+        apt-get install -y devscripts build-essential fakeroot dpkg-dev
         
-        # 下载 Debian 的 Firefox 源码
-        apt-get source firefox-esr
+        # 3. 下载 Firefox ESR 源码
+        apt-get source -o APT::Sandbox::User=root firefox-esr
         
-        # 进入源码目录（自动匹配版本号）
+        # 4. 进入源码目录并安装编译依赖
         cd $(ls -d firefox-esr-*/ | head -n 1)
-        
-        # 自动安装编译 Firefox 需要的所有依赖库
-        sudo mk-build-deps -i -r
+        mk-build-deps -i -r
 
+    # ✅ 后续步骤继续在容器内运行
     - name: Patch debian/rules for Zen 4
+      container:
+        image: debian:trixie-slim
+        options: --user root
       run: |
-        cd $(ls -d firefox-*/ | head -n 1)
-        # 将 -march=znver4 优雅地追加到 Debian 的编译规则中
-        # 插入到文件开头，确保生效
+        cd $(ls -d firefox-esr-*/ | head -n 1)
         sed -i '1a DEB_CFLAGS_MAINT_APPEND += -march=znver4\nDEB_CXXFLAGS_MAINT_APPEND += -march=znver4\nDEB_LDFLAGS_MAINT_APPEND += -march=znver4\nexport DEB_CFLAGS_MAINT_APPEND DEB_CXXFLAGS_MAINT_APPEND DEB_LDFLAGS_MAINT_APPEND' debian/rules
 
     - name: Compile and Package
+      container:
+        image: debian:trixie-slim
+        options: --user root
       run: |
-        cd $(ls -d firefox-*/ | head -n 1)
-        # 开始编译并打包，-us -uc 表示不签名，-b 表示只编译二进制
+        cd $(ls -d firefox-esr-*/ | head -n 1)
         dpkg-buildpackage -us -uc -b
 
     - name: Upload .deb artifact
       uses: actions/upload-artifact@v4
       with:
-        name: firefox-zen4-deb
-        # 提取上一层目录中生成的 .deb 文件
+        name: firefox-esr-zen4-deb
         path: ./*.deb
         retention-days: 30

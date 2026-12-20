@@ -8,9 +8,6 @@ on:
         required: true
         default: 'esr153'
       jobs:
-        # 137 = OOM. 托管 runner 只有 ~16GB 内存，并行越高越容易爆。
-        # 默认 1 (最省内存, 但很慢, 可能顶到 6h 上限); 内存够大的
-        # self-hosted / larger runner 可调到 2~4.
         description: 'Parallel jobs for make & cargo (1=lowest RAM)'
         required: true
         default: '1'
@@ -27,10 +24,9 @@ jobs:
       GIT_REF: ${{ github.event.inputs.git_ref }}
       CARGO_BUILD_JOBS: ${{ github.event.inputs.jobs }}
       RUST_MIN_STACK: "16777216"
-      #HOME: /root
-       PIP_CACHE_DIR: ${{ github.workspace }}/.cache/pip
+      PIP_CACHE_DIR: ${{ github.workspace }}/.cache/pip
       MOZBUILD_STATE_PATH: ${{ github.workspace }}/.mozbuild
-    
+
     steps:
       - name: Free disk space (host)
         run: |
@@ -76,7 +72,16 @@ jobs:
             libpulse-dev libsqlite3-dev libxml2-dev libxslt1-dev \
             zlib1g-dev libbz2-dev libssl-dev libicu-dev \
             yasm nasm ccache
-          # 显式安装, 不再依赖 build-dep (Ubuntu 源里没有 firefox-esr 的 deb-src)
+
+      - name: Install rustup
+        run: |
+          sudo apt-get install -y rustup || {
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+            source "$HOME/.cargo/env"
+          }
+          rustup default stable
+          rustc --version
+          cargo --version
 
       - name: Clone firefox source from GitHub
         run: |
@@ -106,6 +111,7 @@ jobs:
           ac_add_options --disable-webrtc
           ac_add_options --disable-eme
           ac_add_options --disable-necko-wifi
+          ac_add_options --enable-bootstrap
           export RUSTFLAGS="-C target-cpu=znver4"
           EOF
           cat mozconfig
@@ -113,12 +119,12 @@ jobs:
       - name: Build
         run: |
           cd firefox-src
-          ./mach build
+          python3.12 ./mach build
 
       - name: Package into .deb
         run: |
           cd firefox-src
-          python3.12 ./mach build
+          python3.12 ./mach package
           DIST=$(ls -d obj-*/dist 2>/dev/null | head -n 1)
           test -n "$DIST" || { echo "dist dir not found"; exit 1; }
           DESTDIR="$PWD/debroot"

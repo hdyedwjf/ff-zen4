@@ -1,0 +1,145 @@
+name: Build Firefox ESR 153 Zen4 Deb
+
+on:
+  workflow_dispatch:
+    inputs:
+      git_ref:
+        description: 'Git branch or tag to build (esr153 verified reachable)'
+        required: true
+        default: 'esr153'
+      jobs:
+        # 137 = OOM. 托管 runner 只有 ~16GB 内存，并行越高越容易爆。
+        # 默认 1 (最省内存, 但很慢, 可能顶到 6h 上限); 内存够大的
+        # self-hosted / larger runner 可调到 2~4.
+        description: 'Parallel jobs for make & cargo (1=lowest RAM)'
+        required: true
+        default: '1'
+        type: choice
+        options: ['1', '2', '3', '4']
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash --noprofile --norc -e -o pipefail {0}
+    env:
+      GIT_REF: ${{ github.event.inputs.git_ref }}
+      CARGO_BUILD_JOBS: ${{ github.event.inputs.jobs }}
+      RUST_MIN_STACK: "16777216"
+      HOME: /root
+      PIP_CACHE_DIR: /root/.cache/pip
+      MOZBUILD_STATE_PATH: /root/.mozbuild
+
+    steps:
+      - name: Free disk space (host)
+        run: |
+          echo "=== before ==="; df -h /
+          sudo rm -rf /usr/share/dotnet || true
+          sudo rm -rf /usr/local/lib/android || true
+          sudo rm -rf /opt/hostedtoolcache || true
+          sudo rm -rf /usr/local/.ghcup || true
+          sudo apt-get clean || true
+          docker system prune -af --volumes || true
+          echo "=== after ==="; df -h /
+
+      - name: Show memory / add swap
+        run: |
+          free -h || true
+          if ! swapon --show 2>/dev/null | grep -q .; then
+            sudo fallocate -l 16G /swapfile 2>/dev/null || \
+              sudo dd if=/dev/zero of=/swapfile bs=1M count=16384 2>/dev/null || true
+            if [ -f /swapfile ]; then
+              sudo chmod 600 /swapfile 2>/dev/null || true
+              sudo mkswap /swapfile 2>/dev/null || true
+              sudo swapon /swapfile 2>/dev/null || echo "swapon failed; relying on low -j"
+            fi
+          fi
+          free -h || true
+
+      - name: Install base tools + Firefox build deps (explicit)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            curl git ca-certificates unzip tar file \
+            python3 python3-venv python3-dev \
+            build-essential pkg-config \
+            libasound2-dev libcurl4-openssl-dev \
+            libdbus-glib-1-dev libdbus-1-dev \
+            libgtk-3-dev libxt-dev \
+            libx11-dev libx11-xcb-dev libxcb1-dev \
+            libxcomposite-dev libxdamage-dev libxext-dev libxfixes-dev \
+            libxrandr-dev libxrender-dev \
+            libgl1-mesa-dev libglib2.0-dev libpango1.0-dev libcairo2-dev \
+            libstartup-notification0-dev \
+            libnss3-dev libnspr4-dev libffi-dev libevent-dev \
+            libpulse-dev libsqlite3-dev libxml2-dev libxslt1-dev \
+            zlib1g-dev libbz2-dev libssl-dev libicu-dev \
+            yasm nasm ccache
+          # 显式安装, 不再依赖 build-dep (Ubuntu 源里没有 firefox-esr 的 deb-src)
+
+      - name: Clone firefox source from GitHub
+        run: |
+          if ! git ls-remote https://github.com/mozilla-firefox/firefox.git "$GIT_REF" >/dev/null; then
+            echo "ref '$GIT_REF' not found; available ESR refs:"
+            git ls-remote --heads --tags https://github.com/mozilla-firefox/firefox.git | grep -i esr
+            exit 1
+          fi
+          git clone --depth 1 --branch "$GIT_REF" \
+            https://github.com/mozilla-firefox/firefox.git firefox-src
+          cd firefox-src
+          git log -1 --oneline
+
+      - name: Write mozconfig (Zen 4, low-RAM)
+        run: |
+          cd firefox-src
+          cat > mozconfig <<'EOF'
+          mk_add_options MOZ_OBJDIR=@TOPSRCDIR@/obj-ff
+          mk_add_options MOZ_MAKE_FLAGS="-j${{ github.event.inputs.jobs }}"
+          ac_add_options --enable-project=browser
+          ac_add_options --enable-release
+          ac_add_options --enable-optimize="-O2 -march=znver4 -mtune=znver4"
+          ac_add_options --disable-debug
+          ac_add_options --enable-jemalloc
+          ac_add_options --enable-strip
+          ac_add_options --disable-crashreporter
+          ac_add_options --disable-webrtc
+          ac_add_options --disable-eme
+          ac_add_options --disable-necko-wifi
+          export RUSTFLAGS="-C target-cpu=znver4"
+          EOF
+          cat mozconfig
+
+      - name: Build
+        run: |
+          cd firefox-src
+          ./mach build
+
+      - name: Package into .deb
+        run: |
+          cd firefox-src
+          ./mach package
+          DIST=$(ls -d obj-*/dist 2>/dev/null | head -n 1)
+          test -n "$DIST" || { echo "dist dir not found"; exit 1; }
+          DESTDIR="$PWD/debroot"
+          rm -rf "$DESTDIR"
+          mkdir -p "$DESTDIR/usr/lib/firefox-zen4" "$DESTDIR/usr/bin" "$DESTDIR/DEBIAN"
+          cp -a "$DIST"/firefox/. "$DESTDIR/usr/lib/firefox-zen4/"
+          ln -sf /usr/lib/firefox-zen4/firefox "$DESTDIR/usr/bin/firefox-zen4"
+          cat > "$DESTDIR/DEBIAN/control" <<EOF
+          Package: firefox-zen4
+          Version: ${GIT_REF}-zen4
+          Architecture: amd64
+          Maintainer: you@example.com
+          Description: Firefox built with znver4
+           Custom build for AMD Zen 4 (AVX-512) on Ubuntu.
+          EOF
+          dpkg-deb --build "$DESTDIR" firefox-zen4.deb
+          ls -lh *.deb
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: firefox-esr153-zen4-deb
+          path: firefox-src/*.deb
+          retention-days: 30

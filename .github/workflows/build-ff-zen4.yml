@@ -1,0 +1,69 @@
+name: Build Firefox Zen4 Deb
+
+on:
+  workflow_dispatch: # 允许手动触发
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: debian:trixie-slim # 使用 Debian 13 容器
+
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v4
+
+    - name: Free up disk space
+      run: |
+        echo "清理前磁盘空间："
+        df -h
+        # 暴力清理不需要的预装环境，腾出 40G+ 空间
+        sudo rm -rf /usr/local/lib/android || true
+        sudo rm -rf /usr/share/dotnet || true
+        sudo rm -rf /opt/hostedtoolcache || true
+        sudo rm -rf /usr/share/swift || true
+        sudo rm -rf /usr/local/.ghcup || true
+        sudo rm -rf /opt/microsoft /opt/google || true
+        sudo apt-get clean || true
+        docker system prune -af --volumes || true
+        echo "清理后磁盘空间："
+        df -h
+
+    - name: Setup environment & Get source
+      run: |
+        # 开启 deb-src 源码仓库
+        sudo sed -i 's/^# deb-src/deb-src/' /etc/apt/sources.list
+        sudo apt-get update
+        
+        # 安装基础打包工具
+        sudo apt-get install -y devscripts build-essential fakeroot dpkg-dev
+        
+        # 下载 Debian 的 Firefox 源码
+        apt-get source firefox-esr
+        
+        # 进入源码目录（自动匹配版本号）
+        cd $(ls -d firefox-esr-*/ | head -n 1)
+        
+        # 自动安装编译 Firefox 需要的所有依赖库
+        sudo mk-build-deps -i -r
+
+    - name: Patch debian/rules for Zen 4
+      run: |
+        cd $(ls -d firefox-*/ | head -n 1)
+        # 将 -march=znver4 优雅地追加到 Debian 的编译规则中
+        # 插入到文件开头，确保生效
+        sed -i '1a DEB_CFLAGS_MAINT_APPEND += -march=znver4\nDEB_CXXFLAGS_MAINT_APPEND += -march=znver4\nDEB_LDFLAGS_MAINT_APPEND += -march=znver4\nexport DEB_CFLAGS_MAINT_APPEND DEB_CXXFLAGS_MAINT_APPEND DEB_LDFLAGS_MAINT_APPEND' debian/rules
+
+    - name: Compile and Package
+      run: |
+        cd $(ls -d firefox-*/ | head -n 1)
+        # 开始编译并打包，-us -uc 表示不签名，-b 表示只编译二进制
+        dpkg-buildpackage -us -uc -b
+
+    - name: Upload .deb artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: firefox-zen4-deb
+        # 提取上一层目录中生成的 .deb 文件
+        path: ./*.deb
+        retention-days: 30

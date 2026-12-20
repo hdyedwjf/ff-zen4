@@ -119,7 +119,7 @@ jobs:
       - name: Build
         run: |
           cd firefox-src
-          python3.12 ./mach build
+          python3 ./mach build
 
       - name: Package into .deb
         run: |

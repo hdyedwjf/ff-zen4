@@ -1,0 +1,127 @@
+name: Build Firefox ESR (Debian trixie, znver4)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Debian source version (empty = latest trixie)
+        required: false
+        default: ""
+      debug_symbols:
+        description: Keep debug symbols (slower, much larger artifact)
+        required: false
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/build-firefox-esr-znver4.yml
+
+concurrency:
+  group: firefox-esr-znver4-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      DEBUG_SYMBOLS: ${{ github.event.inputs.debug_symbols || 'false' }}
+      FIREFOX_VERSION: ${{ github.event.inputs.version }}
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost \
+            /usr/share/swift \
+            /opt/microsoft \
+            /usr/local/share/powershell
+          sudo apt-get clean
+          sudo docker image prune -af || true
+          df -h /
+
+      - name: Write build script
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/artifacts"
+          cat > "$GITHUB_WORKSPACE/build-firefox-esr.sh" <<'SCRIPT'
+          #!/bin/bash
+          set -euxo pipefail
+
+          if ls /etc/apt/sources.list.d/*.sources >/dev/null 2>&1; then
+            sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/*.sources
+          fi
+          if [ -f /etc/apt/sources.list ] && grep -q '^deb ' /etc/apt/sources.list; then
+            grep '^deb ' /etc/apt/sources.list | sed 's/^deb /deb-src /' >> /etc/apt/sources.list
+          fi
+
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates
+
+          if [ -n "${FIREFOX_VERSION:-}" ]; then
+            apt-get build-dep -y "firefox-esr=${FIREFOX_VERSION}"
+            apt-get source "firefox-esr=${FIREFOX_VERSION}"
+          else
+            apt-get build-dep -y firefox-esr
+            apt-get source firefox-esr
+          fi
+
+          cd firefox-esr-*/
+          echo "Source: $(pwd)"
+          echo "CPU: $(grep -m1 '^model name' /proc/cpuinfo || true), nproc=$(nproc)"
+
+          cat >> debian/browser.mozconfig.in <<'EOF'
+          export CFLAGS="$CFLAGS -march=znver4"
+          export CXXFLAGS="$CXXFLAGS -march=znver4"
+          export RUSTFLAGS="$RUSTFLAGS -C target-cpu=znver4"
+          EOF
+
+          if [ "${DEBUG_SYMBOLS:-false}" != "true" ]; then
+            echo "ac_add_options --disable-debug-symbols" >> debian/browser.mozconfig.in
+          fi
+
+          export DEB_BUILD_OPTIONS="parallel=$(nproc) noautodbgsym"
+          if ! dpkg-buildpackage -B -uc -us -j"$(nproc)" > /work/build.log 2>&1; then
+            tail -n 200 /work/build.log
+            exit 1
+          fi
+
+          tail -n 20 /work/build.log
+          grep -E '^(OS_CFLAGS|OS_CXXFLAGS|RUSTFLAGS) = ' build-browser/config/autoconf.mk || true
+
+          mkdir -p /work/artifacts
+          mv /work/*.deb /work/artifacts/
+          ls -lh /work/artifacts
+          SCRIPT
+          chmod +x "$GITHUB_WORKSPACE/build-firefox-esr.sh"
+
+      - name: Build in debian:trixie container
+        run: |
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/work" \
+            -w /work \
+            -e DEBIAN_FRONTEND=noninteractive \
+            -e DEBUG_SYMBOLS="$DEBUG_SYMBOLS" \
+            -e FIREFOX_VERSION="$FIREFOX_VERSION" \
+            debian:trixie bash /work/build-firefox-esr.sh
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ github.run_number }}
+          path: build.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Upload .deb
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: firefox-esr-znver4-${{ github.run_number }}
+          path: artifacts/*.deb
+          if-no-files-found: error
+          retention-days: 14
